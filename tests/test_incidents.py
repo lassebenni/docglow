@@ -70,3 +70,16 @@ def test_malformed_incident_is_dropped_and_missing_file_is_a_noop(tmp_path):
     attach_incidents(untouched, tmp_path / "nope.json")
     attach_incidents(untouched, None)
     assert all("incidents" not in m for m in untouched.values())
+
+
+def test_invalid_values_are_skipped_not_fatal(tmp_path):
+    from docglow.generator.incidents import attach_incidents
+
+    good = {"status": "fail", "first_failed_at": "2026-12-01", "last_failed_at": "2026-12-02", "days_failing": 2}
+    bad = {**good, "last_failed_at": None}
+    f = tmp_path / "i.json"
+    f.write_text(json.dumps({"generated_at": 5, "tests": {"t1": [good, bad]}}))
+    models = {"m": {"test_results": [{"test_unique_id": "t1", "test_name": "n"}]}}
+    attach_incidents(models, f)
+    assert len(models["m"]["incidents"]) == 1
+    assert models["m"]["incidents_generated_at"] is None

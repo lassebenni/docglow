@@ -37,7 +37,7 @@ function IncidentTable({ rows, showResolved }: { rows: readonly ModelIncident[];
         <tbody>
           {rows.map(incident => (
             <tr
-              key={`${incident.test_name}-${incident.column_name ?? ''}-${incident.first_failed_at}`}
+              key={`${incident.test_unique_id ?? incident.test_name}-${incident.column_name ?? ''}-${incident.first_failed_at}`}
               className="border-t border-[var(--border)] align-top"
               data-testid="incident-row"
             >
@@ -76,7 +76,7 @@ export function IncidentsTab({ incidents, generatedAt }: IncidentsTabProps) {
     <div className="space-y-4" data-testid="model-incidents-tab">
       {open.length === 0 ? (
         <div className="p-4 text-sm text-[var(--text-muted)]" data-testid="incidents-none-open">
-          No open incidents. Every test on this model passed on its latest run.
+          No open incidents in the test runs on record.
         </div>
       ) : (
         <IncidentTable rows={open} showResolved={false} />

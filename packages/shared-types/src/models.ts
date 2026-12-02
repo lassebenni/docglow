@@ -332,6 +332,7 @@ export type DocglowResource = DocglowModel | DocglowSource;
 
 export interface ModelIncident {
   readonly test_name: string;
+  readonly test_unique_id?: string;
   readonly column_name?: string | null;
   readonly status: 'fail' | 'error' | 'warn';
   /** First day of the failing run (YYYY-MM-DD). */

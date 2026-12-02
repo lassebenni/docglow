@@ -106,7 +106,7 @@ from docglow.cloud_hint import maybe_show_hint
     "--incidents-file",
     type=click.Path(path_type=Path),
     default=None,
-    help="JSON file mapping model unique_id to test incidents (runs of consecutive failing "
+    help="JSON file mapping test unique_id to incidents (runs of consecutive failing "
     "days). Adds an 'Incidents' tab to models that have an entry. "
     "See docglow.generator.incidents for the expected shape.",
 )

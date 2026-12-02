@@ -41,7 +41,15 @@ _REQUIRED_KEYS = ("status", "first_failed_at", "last_failed_at", "days_failing")
 
 
 def _valid_incident(incident: Any) -> bool:
-    return isinstance(incident, dict) and all(k in incident for k in _REQUIRED_KEYS)
+    if not isinstance(incident, dict) or not all(k in incident for k in _REQUIRED_KEYS):
+        return False
+    return (
+        incident["status"] in ("fail", "error", "warn")
+        and isinstance(incident["first_failed_at"], str)
+        and isinstance(incident["last_failed_at"], str)
+        and isinstance(incident["days_failing"], int)
+        and not isinstance(incident["days_failing"], bool)
+    )
 
 
 def _load_tests(path: Path) -> tuple[dict[str, Any], str | None] | None:
@@ -57,7 +65,8 @@ def _load_tests(path: Path) -> tuple[dict[str, Any], str | None] | None:
     if not isinstance(tests, dict):
         logger.warning("%s: expected an object with a 'tests' map — skipping", path)
         return None
-    return tests, payload.get("generated_at")
+    generated_at = payload.get("generated_at")
+    return tests, generated_at if isinstance(generated_at, str) else None
 
 
 def attach_incidents(models: dict[str, dict[str, Any]], incidents_path: Path | None) -> None:
@@ -82,9 +91,12 @@ def attach_incidents(models: dict[str, dict[str, Any]], incidents_path: Path | N
             continue
         incidents: list[dict[str, Any]] = []
         for test in test_results:
-            for incident in tests.get(test.get("test_unique_id", ""), []):
+            found = tests.get(test.get("test_unique_id", ""), [])
+            for incident in found if isinstance(found, list) else []:
                 if _valid_incident(incident):
-                    incidents.append({"test_name": test["test_name"], **incident})
+                    incidents.append(
+                        {**incident, "test_name": test["test_name"], "test_unique_id": test["test_unique_id"]}
+                    )
         # open first, then newest failure first (two stable sorts)
         incidents.sort(key=lambda i: i["last_failed_at"], reverse=True)
         incidents.sort(key=lambda i: i.get("resolved_at") is not None)
