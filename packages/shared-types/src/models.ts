@@ -163,6 +163,14 @@ export interface DocglowModel {
    */
   readonly sample_data?: SampleData;
   /**
+   * Test incidents (runs of consecutive failing days) attached at
+   * site-generation time from `--incidents-file`. Omitted when the model has
+   * no entry in the file.
+   */
+  readonly incidents?: readonly ModelIncident[];
+  /** When the incidents file was generated (ISO 8601). */
+  readonly incidents_generated_at?: string | null;
+  /**
    * Static HTML concept docs for this model. Attached at site-generation time
    * from ``meta.docglow.docs`` and/or convention files under ``docs_dir``.
    * Each entry is rendered as a tab with an iframe pointing at the copied
@@ -321,3 +329,17 @@ export interface DocglowMetric {
 
 /** Union type for any resource that can be displayed. */
 export type DocglowResource = DocglowModel | DocglowSource;
+
+export interface ModelIncident {
+  readonly test_name: string;
+  readonly column_name?: string | null;
+  readonly status: 'fail' | 'error' | 'warn';
+  /** First day of the failing run (YYYY-MM-DD). */
+  readonly first_failed_at: string;
+  /** Last day the test failed (YYYY-MM-DD). */
+  readonly last_failed_at: string;
+  readonly days_failing: number;
+  /** First day the test passed again; null while the incident is open. */
+  readonly resolved_at?: string | null;
+  readonly message?: string | null;
+}

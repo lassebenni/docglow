@@ -11,6 +11,7 @@ import { LineageFlow } from '../components/lineage/LineageFlow'
 import { CteFlow } from '../components/lineage/CteFlow'
 import { StatisticsTab } from '../components/models/StatisticsTab'
 import { QuestionsTab } from '../components/models/QuestionsTab'
+import { IncidentsTab } from '../components/models/IncidentsTab'
 import { TestsTab } from '../components/tests/TestsTab'
 import {
   ColumnExpandControls,
@@ -126,10 +127,10 @@ function DependencyList({
   )
 }
 
-type BuiltInTab = 'columns' | 'documentation' | 'questions' | 'sql' | 'data' | 'lineage' | 'erd' | 'tests' | 'statistics'
+type BuiltInTab = 'columns' | 'documentation' | 'questions' | 'sql' | 'data' | 'lineage' | 'erd' | 'tests' | 'statistics' | 'incidents'
 
 const BUILT_IN_TABS = [
-  'columns', 'documentation', 'questions', 'sql', 'data', 'lineage', 'erd', 'tests', 'statistics',
+  'columns', 'documentation', 'questions', 'sql', 'data', 'lineage', 'erd', 'tests', 'statistics', 'incidents',
 ] as const satisfies readonly BuiltInTab[]
 
 function isBuiltInTab(tab: string): tab is BuiltInTab {
@@ -412,6 +413,8 @@ export function ModelPage() {
   const hasSampleData = Boolean(model.sample_data)
   const hasProfiles = model.columns.some(c => c.profile != null)
   const hasQuestions = (model.questions?.length ?? 0) > 0
+  const hasIncidents = model.incidents != null
+  const openIncidentCount = model.incidents?.filter(i => !i.resolved_at).length ?? 0
   const tabs: { key: string; label: string }[] = [
     { key: 'columns', label: `Columns (${model.columns.length})` },
     { key: 'documentation', label: 'Documentation' },
@@ -423,6 +426,7 @@ export function ModelPage() {
     { key: 'lineage', label: 'Lineage' },
     ...(erdEnabled ? [{ key: 'erd' as const, label: 'ERD' }] : []),
     { key: 'tests', label: `Tests (${model.test_results.length})` },
+    ...(hasIncidents ? [{ key: 'incidents' as const, label: `Incidents (${openIncidentCount})` }] : []),
   ]
   const activeCustomDoc = customDocs.find(doc => doc.slug === activeTab)
 
@@ -858,6 +862,10 @@ export function ModelPage() {
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'incidents' && model.incidents && (
+        <IncidentsTab incidents={model.incidents} generatedAt={model.incidents_generated_at} />
       )}
 
       {activeTab === 'tests' && (
