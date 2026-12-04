@@ -103,6 +103,14 @@ from docglow.cloud_hint import maybe_show_hint
     "See docglow.generator.sample_data for the expected payload shape.",
 )
 @click.option(
+    "--incidents-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="JSON file mapping test unique_id to incidents (runs of consecutive failing "
+    "days). Adds an 'Incidents' tab to models that have an entry. "
+    "See docglow.generator.incidents for the expected shape.",
+)
+@click.option(
     "--docs-dir",
     type=click.Path(path_type=Path),
     default=None,
@@ -151,6 +159,7 @@ def generate(
     fail_under: float | None,
     enable_erd: bool,
     sample_data_dir: Path | None,
+    incidents_file: Path | None,
     docs_dir: Path | None,
     exposure_field_lineage: Path | None,
     term_aliases: Path | None,
@@ -266,6 +275,7 @@ def generate(
                 column_lineage_workers=workers,
                 enable_erd=enable_erd,
                 sample_data_dir=sample_data_dir,
+                incidents_path=incidents_file,
                 docs_dir=docs_dir,
                 exposure_field_lineage_path=exposure_field_lineage,
                 term_aliases_path=term_aliases_path,

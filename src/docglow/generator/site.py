@@ -41,6 +41,7 @@ def generate_site(
     docs_dir: Path | None = None,
     exposure_field_lineage_path: Path | None = None,
     term_aliases_path: Path | None = None,
+    incidents_path: Path | None = None,
 ) -> tuple[Path, float]:
     """Generate the docglow static site.
 
@@ -133,6 +134,11 @@ def generate_site(
 
         attach_sample_data(docglow_data["models"], sample_data_dir)
         attach_sample_data(docglow_data["seeds"], sample_data_dir, skip_existing=True)
+
+    if incidents_path is not None:
+        from docglow.generator.incidents import attach_incidents
+
+        attach_incidents(docglow_data["models"], incidents_path)
 
     from docglow.generator.custom_docs import attach_custom_docs
 

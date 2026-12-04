@@ -45,6 +45,7 @@ export type {
   QuestionVerification,
   ProfilingMeta,
   SampleData,
+  ModelIncident,
   TestResult,
   TopValue,
 } from "./models.js";
