@@ -95,7 +95,11 @@ def attach_incidents(models: dict[str, dict[str, Any]], incidents_path: Path | N
             for incident in found if isinstance(found, list) else []:
                 if _valid_incident(incident):
                     incidents.append(
-                        {**incident, "test_name": test["test_name"], "test_unique_id": test["test_unique_id"]}
+                        {
+                            **incident,
+                            "test_name": test["test_name"],
+                            "test_unique_id": test["test_unique_id"],
+                        }
                     )
         # open first, then newest failure first (two stable sorts)
         incidents.sort(key=lambda i: i["last_failed_at"], reverse=True)
