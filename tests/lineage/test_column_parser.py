@@ -606,6 +606,63 @@ class TestBuildSchemaMapping:
         assert marts_orders == {"order_id": "BIGINT"}
         assert staging_orders != marts_orders
 
+    def test_table_name_is_added_next_to_the_dbt_name(self) -> None:
+        """Compiled SQL uses the table name; Jinja-stripped SQL still uses the dbt name."""
+        sources = {
+            "source.p.erp.location": {
+                "name": "location",
+                "schema": "raw",
+                "database": "db",
+                "columns": [{"name": "Code", "data_type": "TEXT"}],
+            }
+        }
+        schema = build_schema_mapping(
+            {}, sources, table_names={"source.p.erp.location": "erp_location"}
+        )
+        assert schema["db"]["raw"]["erp_location"] == {"Code": "TEXT"}
+        assert schema["db"]["raw"]["location"] == {"Code": "TEXT"}
+
+    def test_table_name_wins_over_another_relations_dbt_name(self) -> None:
+        def relation(name: str, column: str) -> dict[str, object]:
+            return {
+                "name": name,
+                "schema": "raw",
+                "database": "db",
+                "columns": [{"name": column, "data_type": "TEXT"}],
+            }
+
+        sources = {"source.p.a": relation("items", "a_col"), "source.p.b": relation("b", "b_col")}
+        for order in (sources, dict(reversed(sources.items()))):
+            schema = build_schema_mapping(
+                {}, order, table_names={"source.p.a": "erp_a", "source.p.b": "items"}
+            )
+            assert schema["db"]["raw"]["items"] == {"b_col": "TEXT"}
+
+
+class TestCapitalisedColumns:
+    SQL = """
+    with source as (select * from db.raw.t),
+    ranked as (select *, row_number() over (order by id) as rn from source),
+    final as (select "Code" as code from ranked where rn = 1)
+    select * from final
+    """
+
+    def test_postgres_quoted_column_is_traced(self) -> None:
+        schema = {"db": {"raw": {"t": {"Code": "TEXT", "id": "INT"}}}}
+        result = parse_column_lineage(
+            self.SQL, schema=schema, dialect="postgres", known_columns=["code"]
+        )
+        assert [d.source_column.strip('"') for d in result["code"]] == ["Code"]
+        assert list(schema["db"]["raw"]["t"]) == ["Code", "id"], "caller's schema is unchanged"
+
+    def test_snowflake_uppercase_columns_still_match_unquoted_sql(self) -> None:
+        sql = self.SQL.replace('"Code"', "code")
+        schema = {"DB": {"RAW": {"T": {"CODE": "TEXT", "ID": "INT"}}}}
+        result = parse_column_lineage(
+            sql, schema=schema, dialect="snowflake", known_columns=["code"]
+        )
+        assert [d.source_column.lower() for d in result["code"]] == ["code"]
+
 
 class TestSupplementUnresolvedColumns:
     def test_case_sign_flip_lists_all_expression_columns(self) -> None:

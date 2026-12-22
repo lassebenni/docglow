@@ -149,6 +149,17 @@ class TableResolver:
         return None
 
 
+def table_names(*manifest_maps: dict[str, Any] | None) -> dict[str, str]:
+    """Map unique_id to the warehouse table name, taken from each ``relation_name``."""
+    names: dict[str, str] = {}
+    for entries in manifest_maps:
+        for uid, entry in (entries or {}).items():
+            relation_name = getattr(entry, "relation_name", None)
+            if relation_name:
+                names[uid] = _clean_relation_name(relation_name).rsplit(".", 1)[-1]
+    return names
+
+
 def _clean_relation_name(name: str) -> str:
     """Remove quoting characters from a relation name.
 

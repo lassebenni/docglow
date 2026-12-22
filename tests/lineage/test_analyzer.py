@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -755,3 +756,63 @@ class TestSeedAndSnapshotParents:
         )
         edges = {(d["source_model"], d["source_column"]) for d in result["model.p.dim"]["label"]}
         assert edges == {("model.p.stg", "label"), ("seed.p.extra", "label")}
+
+
+class TestSourceIdentifierDiffersFromName:
+    """A source's dbt name often differs from its table; the SQL only shows the table."""
+
+    SQL = """
+    with source as (select * from "db"."raw"."erp_location"),
+    ranked as (
+        select *, row_number() over (partition by "Code" order by loaded_at) as rn from source
+    ),
+    final as (
+        select upper("Code") as code, "Bin Code" as bin_code, loaded_at as ingested_at
+        from ranked where rn = 1
+    )
+    select * from final
+    """
+
+    @staticmethod
+    def _columns(*names: str) -> list[dict[str, str]]:
+        return [{"name": n, "data_type": "TEXT"} for n in names]
+
+    def _analyze(self) -> Any:
+        source_id = "source.p.erp.location"
+        model = {
+            "name": "stg_location",
+            "schema": "s",
+            "database": "db",
+            "columns": self._columns("code", "bin_code", "ingested_at"),
+            "compiled_sql": self.SQL,
+        }
+        source = {
+            "name": "location",
+            "source_name": "erp",
+            "schema": "raw",
+            "database": "db",
+            "columns": self._columns("Code", "Bin Code", "loaded_at"),
+        }
+        manifest_source = SimpleNamespace(relation_name='"db"."raw"."erp_location"')
+        return analyze_column_lineage(
+            {"model.p.stg_location": model},
+            {source_id: source},
+            {},
+            {},
+            dialect="postgres",
+            manifest_sources={source_id: manifest_source},
+            max_workers=1,
+        )["model.p.stg_location"]
+
+    def test_columns_are_traced_through_nested_stars(self) -> None:
+        lineage = self._analyze()
+        parents = {
+            col: {(d.get("source_model"), d.get("source_column", "").strip('"')) for d in deps}
+            for col, deps in lineage.items()
+        }
+        source_id = "source.p.erp.location"
+        assert parents == {
+            "code": {(source_id, "Code")},
+            "bin_code": {(source_id, "Bin Code")},
+            "ingested_at": {(source_id, "loaded_at")},
+        }
