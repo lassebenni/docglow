@@ -696,3 +696,62 @@ class TestBackfillReferencedColumnGaps:
                 "transformation": "passthrough",
             },
         ]
+
+
+class TestSeedAndSnapshotParents:
+    """Seeds and snapshots are parents like any model, so their columns must be traceable."""
+
+    @staticmethod
+    def _node(name: str, sql: str = "") -> dict[str, Any]:
+        return {
+            "name": name,
+            "schema": "s",
+            "database": "db",
+            "columns": [
+                {"name": "code", "data_type": "TEXT"},
+                {"name": "label", "data_type": "TEXT"},
+            ],
+            "compiled_sql": sql,
+        }
+
+    @pytest.mark.parametrize("kind", ["seed", "snapshot"])
+    def test_union_arm_reading_seed_or_snapshot_is_traced(self, kind: str) -> None:
+        sql = """
+        with stg as (select code, label from db.s.stg),
+        extra as (select code, label from db.s.extra),
+        final as (select code, label from stg union all select code, label from extra)
+        select * from final
+        """
+        parent_id = f"{kind}.p.extra"
+        parent = {parent_id: self._node("extra")}
+        result = analyze_column_lineage(
+            {"model.p.stg": self._node("stg"), "model.p.dim": self._node("dim", sql)},
+            {},
+            parent if kind == "seed" else {},
+            parent if kind == "snapshot" else {},
+            dialect="postgres",
+            max_workers=1,
+        )
+        parents = {d["source_model"] for d in result["model.p.dim"]["label"]}
+        assert parents == {"model.p.stg", parent_id}
+
+    def test_joined_seed_column_is_attributed_to_the_seed(self) -> None:
+        sql = """
+        with src as (select code, label from db.s.stg),
+        patch as (select code, label as patched_label from db.s.extra),
+        final as (
+            select src.code, coalesce(patch.patched_label, src.label) as label
+            from src left join patch on src.code = patch.code
+        )
+        select * from final
+        """
+        result = analyze_column_lineage(
+            {"model.p.stg": self._node("stg"), "model.p.dim": self._node("dim", sql)},
+            {},
+            {"seed.p.extra": self._node("extra")},
+            {},
+            dialect="postgres",
+            max_workers=1,
+        )
+        edges = {(d["source_model"], d["source_column"]) for d in result["model.p.dim"]["label"]}
+        assert edges == {("model.p.stg", "label"), ("seed.p.extra", "label")}

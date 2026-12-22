@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from docglow.lineage.sql_ast import expression_sql as _expression_sql
@@ -267,7 +267,7 @@ def _trace_column_in_executor(
                 schema=schema or {},
                 dialect=dialect,
             )
-            deps = _collect_dependencies(node, output_column=col_name, dialect=dialect)
+            deps = _collect_dependencies(node, output_column=col_name)
             if deps:
                 return deps
         except Exception:  # noqa: BLE001
@@ -282,7 +282,7 @@ def _trace_column_in_executor(
                 schema={},
                 dialect=dialect,
             )
-            return _collect_dependencies(node, output_column=col_name, dialect=dialect)
+            return _collect_dependencies(node, output_column=col_name)
         except Exception:  # noqa: BLE001
             return []
 
@@ -542,7 +542,6 @@ def _get_excluded_columns(select: Any) -> set[str]:
 def _collect_dependencies(
     root_node: Any,
     output_column: str | None = None,
-    dialect: str | None = None,
 ) -> list[ColumnDependency]:
     """Walk a SQLGlot lineage node tree and collect leaf dependencies.
 
@@ -559,9 +558,8 @@ def _collect_dependencies(
     ``coalesce(type = 'jaffle', false)`` stay ``derived`` even when the outer
     query is ``SELECT * FROM cte``.
 
-    When the defining expression references more columns than SQLGlot's lineage
-    tree exposed as table leaves (common for CASE with same-named output/input),
-    missing identifiers are supplemented from the expression SQL.
+    Columns SQLGlot could not tie to a table (e.g. unqualified names in a join
+    without schema) are attributed to the source table when there is only one.
     """
     from sqlglot import exp
 
@@ -638,89 +636,52 @@ def _collect_dependencies(
                 )
             ]
 
-    return _supplement_deps_from_expression(deps, dialect=dialect)
+    unresolved = [name for node, _ in all_nodes if (name := _unresolved_column_name(node))]
+    return _supplement_unresolved_columns(deps, unresolved)
 
 
-def _column_names_from_expression(
-    expression: str,
-    dialect: str | None = None,
-) -> list[str]:
-    """Return column identifiers referenced in a SQL expression (stable order)."""
-    if not expression or not expression.strip():
-        return []
+def _unresolved_column_name(lineage_node: Any) -> str | None:
+    """Return the bare name of a column SQLGlot could not tie to any table, else None.
 
-    try:
-        import sqlglot
-        from sqlglot import exp
-    except ImportError:
-        return []
-
-    try:
-        tree = sqlglot.parse_one(expression, dialect=dialect)
-    except Exception:  # noqa: BLE001
-        return []
-
-    names: list[str] = []
-    seen: set[str] = set()
-    for col in tree.find_all(exp.Column):
-        name = col.name
-        if not isinstance(name, str) or not name:
-            continue
-        key = name.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        names.append(name)
-    return names
-
-
-def _supplement_deps_from_expression(
-    deps: list[ColumnDependency],
-    dialect: str | None = None,
-) -> list[ColumnDependency]:
-    """Add missing expression column refs when SQLGlot lineage omitted them.
-
-    Only runs for single-source derived/aggregated expressions so we do not
-    invent cross-table edges. Example: a CASE that flips ``amt_sales_excl_vat``
-    using ``transaction_source`` / ``is_item_discount`` should list all three.
+    SQLGlot marks such a leaf with a ``Placeholder`` source. A qualified name is skipped:
+    its qualifier says it belongs to something other than the table we would guess.
     """
-    if not deps:
+    import sqlglot
+    from sqlglot import exp
+
+    if not isinstance(lineage_node.source, exp.Placeholder):
+        return None
+    try:
+        column = sqlglot.parse_one(lineage_node.name)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(column, exp.Column) or column.table:
+        return None
+    return column.name or None
+
+
+def _supplement_unresolved_columns(
+    deps: list[ColumnDependency],
+    unresolved: list[str],
+) -> list[ColumnDependency]:
+    """Attribute columns SQLGlot could not place to the only source table, if there is one.
+
+    Only names SQLGlot left unresolved qualify. Other names in the expression are either
+    traced already or are CTE aliases, which are not columns of the source table.
+    With more than one source table the owner is unknown, so nothing is added.
+    """
+    if not deps or deps[0].transformation not in ("derived", "aggregated"):
+        return deps
+    if len({d.source_table for d in deps}) != 1:
         return deps
 
-    expression = next((d.expression for d in deps if d.expression), None)
-    if not expression:
-        return deps
-
-    transformation = deps[0].transformation
-    if transformation not in ("derived", "aggregated"):
-        return deps
-
-    tables = [d.source_table for d in deps if d.source_table]
-    unique_tables = list(dict.fromkeys(tables))
-    if len(unique_tables) != 1:
-        return deps
-
-    source_table = unique_tables[0]
-    existing = {
-        (d.source_table.lower(), d.source_column.lower())
-        for d in deps
-        if d.source_table and d.source_column
-    }
-
+    existing = {d.source_column.lower() for d in deps}
     out = list(deps)
-    for name in _column_names_from_expression(expression, dialect=dialect):
-        key = (source_table.lower(), name.lower())
-        if key in existing:
+    for name in unresolved:
+        if name.lower() in existing:
             continue
-        existing.add(key)
-        out.append(
-            ColumnDependency(
-                source_table=source_table,
-                source_column=name,
-                transformation=transformation,
-                expression=expression,
-            )
-        )
+        existing.add(name.lower())
+        out.append(replace(deps[0], source_column=name))
     return out
 
 
@@ -890,8 +851,10 @@ def _is_constant_node(node: Any, exp: Any) -> bool:
 def build_schema_mapping(
     models: dict[str, dict[str, Any]],
     sources: dict[str, dict[str, Any]],
+    seeds: dict[str, dict[str, Any]] | None = None,
+    snapshots: dict[str, dict[str, Any]] | None = None,
 ) -> NestedSchema:
-    """Build a schema mapping for SQLGlot from docglow model/source data.
+    """Build a schema mapping for SQLGlot from every relation a model can read.
 
     Returns a nested dict of {database: {schema: {table: {column: type}}}}
     that SQLGlot's MappingSchema can use to expand SELECT * expressions,
@@ -899,7 +862,7 @@ def build_schema_mapping(
     """
     schema: NestedSchema = {}
 
-    for data in {**models, **sources}.values():
+    for data in {**models, **sources, **(seeds or {}), **(snapshots or {})}.values():
         name = data.get("name", "")
         schema_name = data.get("schema", "")
         database = data.get("database", "")

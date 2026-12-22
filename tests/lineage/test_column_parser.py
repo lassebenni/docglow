@@ -607,7 +607,7 @@ class TestBuildSchemaMapping:
         assert staging_orders != marts_orders
 
 
-class TestSupplementDepsFromExpression:
+class TestSupplementUnresolvedColumns:
     def test_case_sign_flip_lists_all_expression_columns(self) -> None:
         """CASE over same-named amount + flags should list every referenced col."""
         sql = """
@@ -626,29 +626,46 @@ class TestSupplementDepsFromExpression:
         assert "transaction_source" in cols
         assert "is_item_discount" in cols
 
-    def test_supplement_fills_sqlglot_gaps(self) -> None:
-        """When lineage only kept one leaf, expression scan adds the rest."""
-        from docglow.lineage.column_parser import (
-            ColumnDependency,
-            _supplement_deps_from_expression,
-        )
+    def test_unplaced_columns_go_to_the_only_known_table(self) -> None:
+        """Without schema SQLGlot cannot place unqualified names in a join; we still list them."""
+        sql = """
+        select case when kind = 'x' and src.is_flag then 0 else amt end as amt
+        from orders src left join rates r on src.id = r.id
+        """
+        result = parse_column_lineage(sql, dialect="postgres")
+        assert {(d.source_table, d.source_column) for d in result["amt"]} == {
+            ("orders", "is_flag"),
+            ("orders", "kind"),
+            ("orders", "amt"),
+        }
 
-        expr = (
-            "CASE WHEN transaction_source = 'CREDIT_MEMO' THEN amt_sales_excl_vat * -1 "
-            "WHEN transaction_source = 'POS' AND src.is_item_discount THEN 0 "
-            "ELSE amt_sales_excl_vat END"
+    def test_cte_alias_is_not_reported_as_source_column(self) -> None:
+        """An alias defined in a CTE is not a column of the table the CTE reads."""
+        sql = """
+        with src as (select amt as amt_actual, kind from db.s.t),
+        final as (select sum(case when kind = 'a' then amt_actual end) as total from src)
+        select total from final
+        """
+        result = parse_column_lineage(
+            sql, schema={"db": {"s": {"t": {"amt": "INT", "kind": "TEXT"}}}}, dialect="postgres"
         )
-        incomplete = [
-            ColumnDependency(
-                source_table="int_sales_txn_line_enriched",
-                source_column="is_item_discount",
-                transformation="derived",
-                expression=expr,
-            )
-        ]
-        filled = _supplement_deps_from_expression(incomplete, dialect="postgres")
-        cols = {d.source_column for d in filled}
-        assert cols == {"is_item_discount", "amt_sales_excl_vat", "transaction_source"}
+        assert {d.source_column for d in result["total"]} == {"amt", "kind"}
+
+    def test_cte_alias_matching_another_real_column_is_not_reported(self) -> None:
+        """The alias also exists on the table, so a schema check alone would not catch it."""
+        sql = """
+        with src as (select vertical_code as variant_code from db.s.t),
+        final as (select 'x' || variant_code as series from src)
+        select series from final
+        """
+        schema = {"db": {"s": {"t": {"vertical_code": "TEXT", "variant_code": "TEXT"}}}}
+        result = parse_column_lineage(sql, schema=schema, dialect="postgres")
+        assert {d.source_column for d in result["series"]} == {"vertical_code"}
+
+    def test_alias_in_derived_table_is_not_reported(self) -> None:
+        sql = "select upper(x.b) as c from (select a as b from db.s.t) x"
+        result = parse_column_lineage(sql, dialect="postgres")
+        assert {d.source_column for d in result["c"]} == {"a"}
 
 
 class TestQualifiedStarGuard:

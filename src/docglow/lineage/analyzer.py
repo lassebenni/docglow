@@ -33,7 +33,7 @@ from docglow.lineage.table_resolver import TableResolver
 logger = logging.getLogger(__name__)
 
 # Bumped when cached lineage semantics change (e.g. sql_graph richer ops + passthrough).
-_CACHE_FORMAT_VERSION = 21
+_CACHE_FORMAT_VERSION = 22
 
 # Patterns for stripping Jinja from raw dbt SQL
 _JINJA_CONFIG = re.compile(r"\{\{\s*config\s*\(.*?\)\s*\}\}", re.DOTALL)
@@ -406,7 +406,7 @@ def serialize_shared_state(
         manifest_nodes=manifest_nodes,
         manifest_sources=manifest_sources,
     )
-    schema = build_schema_mapping(models, sources)
+    schema = build_schema_mapping(models, sources, seeds, snapshots)
     return {
         "resolver": resolver.to_dict(),
         "schema": schema,
@@ -540,7 +540,7 @@ def analyze_column_lineage(
         manifest_nodes=manifest_nodes,
         manifest_sources=manifest_sources,
     )
-    schema = build_schema_mapping(models, sources)
+    schema = build_schema_mapping(models, sources, seeds, snapshots)
 
     # Load cache if available
     cache = _load_cache(cache_path, dialect)
