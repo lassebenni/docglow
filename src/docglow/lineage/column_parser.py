@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from docglow.lineage.sql_ast import expression_sql as _expression_sql
@@ -123,11 +123,12 @@ def parse_column_lineage(
     # even with no external schema: qualify()'s infer_schema resolves
     # `SELECT * FROM cte` structurally from the CTE's own definition.
     effective_schema: NestedSchema = schema or {}
+    sqlglot_schema = _quote_capitalised_columns(effective_schema, dialect)
     try:
         from sqlglot.optimizer.qualify import qualify
 
         qualified = qualify(
-            root_statement, schema=cast(dict[str, object], effective_schema), infer_schema=True
+            root_statement, schema=cast(dict[str, object], sqlglot_schema), infer_schema=True
         )
         qualified_select = qualified.find(exp.Select)
         if qualified_select is not None:
@@ -212,7 +213,6 @@ def parse_column_lineage(
 
     result: dict[str, list[ColumnDependency]] = {}
     failures: list[str] = []
-    resolved_schema = schema or {}
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         for col_name in output_columns:
@@ -221,7 +221,7 @@ def parse_column_lineage(
                     executor,
                     col_name,
                     trace_sql,
-                    resolved_schema,
+                    sqlglot_schema,
                     dialect,
                 )
                 if deps:
@@ -241,6 +241,30 @@ def parse_column_lineage(
         )
 
     return result
+
+
+def _quote_capitalised_columns(schema: NestedSchema, dialect: str | None) -> NestedSchema:
+    """Return a copy of ``schema`` for SQLGlot with capitalised Postgres columns quoted.
+
+    SQLGlot lowercases unquoted schema columns, so a column stored as ``Code`` would never
+    match ``"Code"`` in the SQL. In Postgres such a column can only be read with quotes.
+    Other dialects are left alone: their catalogs may differ in case from the SQL.
+    """
+    if dialect != "postgres":
+        return schema
+    return {
+        database: {
+            schema_name: {
+                table: {
+                    (f'"{col}"' if col != col.lower() else col): dtype
+                    for col, dtype in columns.items()
+                }
+                for table, columns in tables.items()
+            }
+            for schema_name, tables in schemas.items()
+        }
+        for database, schemas in schema.items()
+    }
 
 
 def _trace_column_in_executor(
@@ -267,7 +291,7 @@ def _trace_column_in_executor(
                 schema=schema or {},
                 dialect=dialect,
             )
-            deps = _collect_dependencies(node, output_column=col_name, dialect=dialect)
+            deps = _collect_dependencies(node, output_column=col_name)
             if deps:
                 return deps
         except Exception:  # noqa: BLE001
@@ -282,7 +306,7 @@ def _trace_column_in_executor(
                 schema={},
                 dialect=dialect,
             )
-            return _collect_dependencies(node, output_column=col_name, dialect=dialect)
+            return _collect_dependencies(node, output_column=col_name)
         except Exception:  # noqa: BLE001
             return []
 
@@ -542,7 +566,6 @@ def _get_excluded_columns(select: Any) -> set[str]:
 def _collect_dependencies(
     root_node: Any,
     output_column: str | None = None,
-    dialect: str | None = None,
 ) -> list[ColumnDependency]:
     """Walk a SQLGlot lineage node tree and collect leaf dependencies.
 
@@ -559,9 +582,8 @@ def _collect_dependencies(
     ``coalesce(type = 'jaffle', false)`` stay ``derived`` even when the outer
     query is ``SELECT * FROM cte``.
 
-    When the defining expression references more columns than SQLGlot's lineage
-    tree exposed as table leaves (common for CASE with same-named output/input),
-    missing identifiers are supplemented from the expression SQL.
+    Columns SQLGlot could not tie to a table (e.g. unqualified names in a join
+    without schema) are attributed to the source table when there is only one.
     """
     from sqlglot import exp
 
@@ -638,89 +660,52 @@ def _collect_dependencies(
                 )
             ]
 
-    return _supplement_deps_from_expression(deps, dialect=dialect)
+    unresolved = [name for node, _ in all_nodes if (name := _unresolved_column_name(node))]
+    return _supplement_unresolved_columns(deps, unresolved)
 
 
-def _column_names_from_expression(
-    expression: str,
-    dialect: str | None = None,
-) -> list[str]:
-    """Return column identifiers referenced in a SQL expression (stable order)."""
-    if not expression or not expression.strip():
-        return []
+def _unresolved_column_name(lineage_node: Any) -> str | None:
+    """Return the bare name of a column SQLGlot could not tie to any table, else None.
 
-    try:
-        import sqlglot
-        from sqlglot import exp
-    except ImportError:
-        return []
-
-    try:
-        tree = sqlglot.parse_one(expression, dialect=dialect)
-    except Exception:  # noqa: BLE001
-        return []
-
-    names: list[str] = []
-    seen: set[str] = set()
-    for col in tree.find_all(exp.Column):
-        name = col.name
-        if not isinstance(name, str) or not name:
-            continue
-        key = name.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        names.append(name)
-    return names
-
-
-def _supplement_deps_from_expression(
-    deps: list[ColumnDependency],
-    dialect: str | None = None,
-) -> list[ColumnDependency]:
-    """Add missing expression column refs when SQLGlot lineage omitted them.
-
-    Only runs for single-source derived/aggregated expressions so we do not
-    invent cross-table edges. Example: a CASE that flips ``amt_sales_excl_vat``
-    using ``transaction_source`` / ``is_item_discount`` should list all three.
+    SQLGlot marks such a leaf with a ``Placeholder`` source. A qualified name is skipped:
+    its qualifier says it belongs to something other than the table we would guess.
     """
-    if not deps:
+    import sqlglot
+    from sqlglot import exp
+
+    if not isinstance(lineage_node.source, exp.Placeholder):
+        return None
+    try:
+        column = sqlglot.parse_one(lineage_node.name)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(column, exp.Column) or column.table:
+        return None
+    return column.name or None
+
+
+def _supplement_unresolved_columns(
+    deps: list[ColumnDependency],
+    unresolved: list[str],
+) -> list[ColumnDependency]:
+    """Attribute columns SQLGlot could not place to the only source table, if there is one.
+
+    Only names SQLGlot left unresolved qualify. Other names in the expression are either
+    traced already or are CTE aliases, which are not columns of the source table.
+    With more than one source table the owner is unknown, so nothing is added.
+    """
+    if not deps or deps[0].transformation not in ("derived", "aggregated"):
+        return deps
+    if len({d.source_table for d in deps}) != 1:
         return deps
 
-    expression = next((d.expression for d in deps if d.expression), None)
-    if not expression:
-        return deps
-
-    transformation = deps[0].transformation
-    if transformation not in ("derived", "aggregated"):
-        return deps
-
-    tables = [d.source_table for d in deps if d.source_table]
-    unique_tables = list(dict.fromkeys(tables))
-    if len(unique_tables) != 1:
-        return deps
-
-    source_table = unique_tables[0]
-    existing = {
-        (d.source_table.lower(), d.source_column.lower())
-        for d in deps
-        if d.source_table and d.source_column
-    }
-
+    existing = {d.source_column.lower() for d in deps}
     out = list(deps)
-    for name in _column_names_from_expression(expression, dialect=dialect):
-        key = (source_table.lower(), name.lower())
-        if key in existing:
+    for name in unresolved:
+        if name.lower() in existing:
             continue
-        existing.add(key)
-        out.append(
-            ColumnDependency(
-                source_table=source_table,
-                source_column=name,
-                transformation=transformation,
-                expression=expression,
-            )
-        )
+        existing.add(name.lower())
+        out.append(replace(deps[0], source_column=name))
     return out
 
 
@@ -890,16 +875,25 @@ def _is_constant_node(node: Any, exp: Any) -> bool:
 def build_schema_mapping(
     models: dict[str, dict[str, Any]],
     sources: dict[str, dict[str, Any]],
+    seeds: dict[str, dict[str, Any]] | None = None,
+    snapshots: dict[str, dict[str, Any]] | None = None,
+    table_names: dict[str, str] | None = None,
 ) -> NestedSchema:
-    """Build a schema mapping for SQLGlot from docglow model/source data.
+    """Build a schema mapping for SQLGlot from every relation a model can read.
 
     Returns a nested dict of {database: {schema: {table: {column: type}}}}
     that SQLGlot's MappingSchema can use to expand SELECT * expressions,
     including qualified stars (e.g. `alias.*`).
+
+    ``table_names`` maps unique_id to the table name in the warehouse, which can differ
+    from the dbt name (source ``identifier``, model ``alias``). Both names are registered:
+    compiled SQL uses the table name, Jinja-stripped SQL the dbt name. If they clash, the
+    table name wins.
     """
     schema: NestedSchema = {}
+    by_table_name: list[tuple[str, str, str, dict[str, str]]] = []
 
-    for data in {**models, **sources}.values():
+    for uid, data in {**models, **sources, **(seeds or {}), **(snapshots or {})}.items():
         name = data.get("name", "")
         schema_name = data.get("schema", "")
         database = data.get("database", "")
@@ -915,5 +909,11 @@ def build_schema_mapping(
             continue
 
         schema.setdefault(database, {}).setdefault(schema_name, {})[name] = col_map
+        table_name = (table_names or {}).get(uid)
+        if table_name:
+            by_table_name.append((database, schema_name, table_name, col_map))
+
+    for database, schema_name, table_name, col_map in by_table_name:
+        schema[database][schema_name][table_name] = col_map
 
     return schema

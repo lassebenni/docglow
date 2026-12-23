@@ -606,8 +606,65 @@ class TestBuildSchemaMapping:
         assert marts_orders == {"order_id": "BIGINT"}
         assert staging_orders != marts_orders
 
+    def test_table_name_is_added_next_to_the_dbt_name(self) -> None:
+        """Compiled SQL uses the table name; Jinja-stripped SQL still uses the dbt name."""
+        sources = {
+            "source.p.erp.location": {
+                "name": "location",
+                "schema": "raw",
+                "database": "db",
+                "columns": [{"name": "Code", "data_type": "TEXT"}],
+            }
+        }
+        schema = build_schema_mapping(
+            {}, sources, table_names={"source.p.erp.location": "erp_location"}
+        )
+        assert schema["db"]["raw"]["erp_location"] == {"Code": "TEXT"}
+        assert schema["db"]["raw"]["location"] == {"Code": "TEXT"}
 
-class TestSupplementDepsFromExpression:
+    def test_table_name_wins_over_another_relations_dbt_name(self) -> None:
+        def relation(name: str, column: str) -> dict[str, object]:
+            return {
+                "name": name,
+                "schema": "raw",
+                "database": "db",
+                "columns": [{"name": column, "data_type": "TEXT"}],
+            }
+
+        sources = {"source.p.a": relation("items", "a_col"), "source.p.b": relation("b", "b_col")}
+        for order in (sources, dict(reversed(sources.items()))):
+            schema = build_schema_mapping(
+                {}, order, table_names={"source.p.a": "erp_a", "source.p.b": "items"}
+            )
+            assert schema["db"]["raw"]["items"] == {"b_col": "TEXT"}
+
+
+class TestCapitalisedColumns:
+    SQL = """
+    with source as (select * from db.raw.t),
+    ranked as (select *, row_number() over (order by id) as rn from source),
+    final as (select "Code" as code from ranked where rn = 1)
+    select * from final
+    """
+
+    def test_postgres_quoted_column_is_traced(self) -> None:
+        schema = {"db": {"raw": {"t": {"Code": "TEXT", "id": "INT"}}}}
+        result = parse_column_lineage(
+            self.SQL, schema=schema, dialect="postgres", known_columns=["code"]
+        )
+        assert [d.source_column.strip('"') for d in result["code"]] == ["Code"]
+        assert list(schema["db"]["raw"]["t"]) == ["Code", "id"], "caller's schema is unchanged"
+
+    def test_snowflake_uppercase_columns_still_match_unquoted_sql(self) -> None:
+        sql = self.SQL.replace('"Code"', "code")
+        schema = {"DB": {"RAW": {"T": {"CODE": "TEXT", "ID": "INT"}}}}
+        result = parse_column_lineage(
+            sql, schema=schema, dialect="snowflake", known_columns=["code"]
+        )
+        assert [d.source_column.lower() for d in result["code"]] == ["code"]
+
+
+class TestSupplementUnresolvedColumns:
     def test_case_sign_flip_lists_all_expression_columns(self) -> None:
         """CASE over same-named amount + flags should list every referenced col."""
         sql = """
@@ -626,29 +683,46 @@ class TestSupplementDepsFromExpression:
         assert "transaction_source" in cols
         assert "is_item_discount" in cols
 
-    def test_supplement_fills_sqlglot_gaps(self) -> None:
-        """When lineage only kept one leaf, expression scan adds the rest."""
-        from docglow.lineage.column_parser import (
-            ColumnDependency,
-            _supplement_deps_from_expression,
-        )
+    def test_unplaced_columns_go_to_the_only_known_table(self) -> None:
+        """Without schema SQLGlot cannot place unqualified names in a join; we still list them."""
+        sql = """
+        select case when kind = 'x' and src.is_flag then 0 else amt end as amt
+        from orders src left join rates r on src.id = r.id
+        """
+        result = parse_column_lineage(sql, dialect="postgres")
+        assert {(d.source_table, d.source_column) for d in result["amt"]} == {
+            ("orders", "is_flag"),
+            ("orders", "kind"),
+            ("orders", "amt"),
+        }
 
-        expr = (
-            "CASE WHEN transaction_source = 'CREDIT_MEMO' THEN amt_sales_excl_vat * -1 "
-            "WHEN transaction_source = 'POS' AND src.is_item_discount THEN 0 "
-            "ELSE amt_sales_excl_vat END"
+    def test_cte_alias_is_not_reported_as_source_column(self) -> None:
+        """An alias defined in a CTE is not a column of the table the CTE reads."""
+        sql = """
+        with src as (select amt as amt_actual, kind from db.s.t),
+        final as (select sum(case when kind = 'a' then amt_actual end) as total from src)
+        select total from final
+        """
+        result = parse_column_lineage(
+            sql, schema={"db": {"s": {"t": {"amt": "INT", "kind": "TEXT"}}}}, dialect="postgres"
         )
-        incomplete = [
-            ColumnDependency(
-                source_table="int_sales_txn_line_enriched",
-                source_column="is_item_discount",
-                transformation="derived",
-                expression=expr,
-            )
-        ]
-        filled = _supplement_deps_from_expression(incomplete, dialect="postgres")
-        cols = {d.source_column for d in filled}
-        assert cols == {"is_item_discount", "amt_sales_excl_vat", "transaction_source"}
+        assert {d.source_column for d in result["total"]} == {"amt", "kind"}
+
+    def test_cte_alias_matching_another_real_column_is_not_reported(self) -> None:
+        """The alias also exists on the table, so a schema check alone would not catch it."""
+        sql = """
+        with src as (select vertical_code as variant_code from db.s.t),
+        final as (select 'x' || variant_code as series from src)
+        select series from final
+        """
+        schema = {"db": {"s": {"t": {"vertical_code": "TEXT", "variant_code": "TEXT"}}}}
+        result = parse_column_lineage(sql, schema=schema, dialect="postgres")
+        assert {d.source_column for d in result["series"]} == {"vertical_code"}
+
+    def test_alias_in_derived_table_is_not_reported(self) -> None:
+        sql = "select upper(x.b) as c from (select a as b from db.s.t) x"
+        result = parse_column_lineage(sql, dialect="postgres")
+        assert {d.source_column for d in result["c"]} == {"a"}
 
 
 class TestQualifiedStarGuard:
