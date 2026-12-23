@@ -123,11 +123,12 @@ def parse_column_lineage(
     # even with no external schema: qualify()'s infer_schema resolves
     # `SELECT * FROM cte` structurally from the CTE's own definition.
     effective_schema: NestedSchema = schema or {}
+    sqlglot_schema = _quote_capitalised_columns(effective_schema, dialect)
     try:
         from sqlglot.optimizer.qualify import qualify
 
         qualified = qualify(
-            root_statement, schema=cast(dict[str, object], effective_schema), infer_schema=True
+            root_statement, schema=cast(dict[str, object], sqlglot_schema), infer_schema=True
         )
         qualified_select = qualified.find(exp.Select)
         if qualified_select is not None:
@@ -212,7 +213,6 @@ def parse_column_lineage(
 
     result: dict[str, list[ColumnDependency]] = {}
     failures: list[str] = []
-    resolved_schema = schema or {}
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         for col_name in output_columns:
@@ -221,7 +221,7 @@ def parse_column_lineage(
                     executor,
                     col_name,
                     trace_sql,
-                    resolved_schema,
+                    sqlglot_schema,
                     dialect,
                 )
                 if deps:
@@ -241,6 +241,30 @@ def parse_column_lineage(
         )
 
     return result
+
+
+def _quote_capitalised_columns(schema: NestedSchema, dialect: str | None) -> NestedSchema:
+    """Return a copy of ``schema`` for SQLGlot with capitalised Postgres columns quoted.
+
+    SQLGlot lowercases unquoted schema columns, so a column stored as ``Code`` would never
+    match ``"Code"`` in the SQL. In Postgres such a column can only be read with quotes.
+    Other dialects are left alone: their catalogs may differ in case from the SQL.
+    """
+    if dialect != "postgres":
+        return schema
+    return {
+        database: {
+            schema_name: {
+                table: {
+                    (f'"{col}"' if col != col.lower() else col): dtype
+                    for col, dtype in columns.items()
+                }
+                for table, columns in tables.items()
+            }
+            for schema_name, tables in schemas.items()
+        }
+        for database, schemas in schema.items()
+    }
 
 
 def _trace_column_in_executor(
@@ -853,16 +877,23 @@ def build_schema_mapping(
     sources: dict[str, dict[str, Any]],
     seeds: dict[str, dict[str, Any]] | None = None,
     snapshots: dict[str, dict[str, Any]] | None = None,
+    table_names: dict[str, str] | None = None,
 ) -> NestedSchema:
     """Build a schema mapping for SQLGlot from every relation a model can read.
 
     Returns a nested dict of {database: {schema: {table: {column: type}}}}
     that SQLGlot's MappingSchema can use to expand SELECT * expressions,
     including qualified stars (e.g. `alias.*`).
+
+    ``table_names`` maps unique_id to the table name in the warehouse, which can differ
+    from the dbt name (source ``identifier``, model ``alias``). Both names are registered:
+    compiled SQL uses the table name, Jinja-stripped SQL the dbt name. If they clash, the
+    table name wins.
     """
     schema: NestedSchema = {}
+    by_table_name: list[tuple[str, str, str, dict[str, str]]] = []
 
-    for data in {**models, **sources, **(seeds or {}), **(snapshots or {})}.values():
+    for uid, data in {**models, **sources, **(seeds or {}), **(snapshots or {})}.items():
         name = data.get("name", "")
         schema_name = data.get("schema", "")
         database = data.get("database", "")
@@ -878,5 +909,11 @@ def build_schema_mapping(
             continue
 
         schema.setdefault(database, {}).setdefault(schema_name, {})[name] = col_map
+        table_name = (table_names or {}).get(uid)
+        if table_name:
+            by_table_name.append((database, schema_name, table_name, col_map))
+
+    for database, schema_name, table_name, col_map in by_table_name:
+        schema[database][schema_name][table_name] = col_map
 
     return schema
